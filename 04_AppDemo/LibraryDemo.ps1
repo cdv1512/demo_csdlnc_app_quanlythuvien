@@ -1,9 +1,11 @@
 param(
     [string]$Server = 'lpc:.',
-    [string]$Database = 'LibraryPractice_Stage2_Test_20261227'
+    [string]$Database = 'LibraryPractice_Stage2_Test_20261227',
+    [switch]$PersistDemoChanges
 )
 
 $ErrorActionPreference = 'Stop'
+$script:persistDemoChanges = $PersistDemoChanges.IsPresent
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -15,6 +17,10 @@ function New-TestConnection {
 
     if ($TargetDatabase -cnotmatch '^LibraryPractice_Stage2_Test_[A-Za-z0-9_]{1,45}$') {
         throw 'Chi cho phep ket noi database kiem thu co tien to LibraryPractice_Stage2_Test_.'
+    }
+    if ($script:persistDemoChanges -and
+        $TargetDatabase -cnotmatch '^LibraryPractice_Stage2_Test_LiveDemo_[A-Za-z0-9_]{1,32}$') {
+        throw 'Che do ghi that chi duoc phep tren database co ten LibraryPractice_Stage2_Test_LiveDemo_<suffix>.'
     }
 
     $builder = [System.Data.SqlClient.SqlConnectionStringBuilder]::new()
@@ -236,13 +242,27 @@ function Invoke-BorrowDemo {
     if ($script:borrowDueDate.Value.Date -le $script:borrowDate.Value.Date) {
         throw 'DueDate phai sau BorrowingDate.'
     }
+    if ($script:persistDemoChanges) {
+        $confirmation = [System.Windows.Forms.MessageBox]::Show(
+            "Giao dich muon se duoc COMMIT va luu that tren database '$($script:databaseBox.Text.Trim())'. Tiep tuc?",
+            'Xac nhan ghi giao dich muon',
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning
+        )
+        if ($confirmation -ne [System.Windows.Forms.DialogResult]::Yes) {
+            Write-DemoLog "Da huy giao dich muon ($loanNo)."
+            return
+        }
+    }
+
+    $finishTransactionSql = if ($script:persistDemoChanges) { 'COMMIT TRANSACTION;' } else { 'ROLLBACK TRANSACTION;' }
 
     $connection = New-TestConnection -TargetServer $script:serverBox.Text.Trim() `
         -TargetDatabase $script:databaseBox.Text.Trim()
     try {
         $command = $connection.CreateCommand()
         try {
-            $command.CommandText = @'
+            $command.CommandText = @"
 SET XACT_ABORT ON;
 BEGIN TRY
     BEGIN TRANSACTION;
@@ -253,14 +273,14 @@ BEGIN TRY
         @CopyNo = @CopyNo,
         @BorrowingDate = @BorrowingDate,
         @DueDate = @DueDate;
-    ROLLBACK TRANSACTION;
+    $finishTransactionSql
 END TRY
 BEGIN CATCH
     IF XACT_STATE() <> 0
         ROLLBACK TRANSACTION;
     THROW;
 END CATCH;
-'@
+"@
             Add-DemoParameter -Command $command -Name '@LoanNo' `
                 -Type ([System.Data.SqlDbType]::VarChar) -Size 25 -Value $loanNo
             Add-DemoParameter -Command $command -Name '@MemberNo' `
@@ -274,7 +294,12 @@ END CATCH;
             Add-DemoParameter -Command $command -Name '@DueDate' `
                 -Type ([System.Data.SqlDbType]::Date) -Value $script:borrowDueDate.Value.Date
             [void]$command.ExecuteNonQuery()
-            Write-DemoLog "Muon thanh cong trong transaction demo; thay doi da rollback an toan ($loanNo)."
+            if ($script:persistDemoChanges) {
+                Write-DemoLog "Muon da commit va luu that tren database ($loanNo)."
+            }
+            else {
+                Write-DemoLog "Muon thanh cong trong transaction demo; thay doi da rollback an toan ($loanNo)."
+            }
         }
         finally {
             $command.Dispose()
@@ -285,11 +310,8 @@ END CATCH;
     }
 }
 
-function Invoke-ReturnDemo {
-    $loanNo = $script:returnLoanNo.Text.Trim()
-    if ([string]::IsNullOrWhiteSpace($loanNo)) {
-        throw 'Nhap LoanNo can tra.'
-    }
+function Get-ReturnLoanDetails {
+    param([string]$LoanNo)
 
     $connection = New-TestConnection -TargetServer $script:serverBox.Text.Trim() `
         -TargetDatabase $script:databaseBox.Text.Trim()
@@ -297,6 +319,104 @@ function Invoke-ReturnDemo {
         $command = $connection.CreateCommand()
         try {
             $command.CommandText = @'
+SELECT
+    L.LoanNo,
+    L.MemberNo,
+    M.FullName,
+    L.ISBN,
+    T.Title,
+    L.CopyNo,
+    L.BorrowingDate,
+    L.DueDate,
+    L.ReturnDate,
+    C.CopyCondition
+FROM dbo.Loan AS L
+INNER JOIN dbo.LibraryMember AS M
+    ON M.MemberNo = L.MemberNo
+INNER JOIN dbo.BookTitle AS T
+    ON T.ISBN = L.ISBN
+INNER JOIN dbo.BookCopy AS C
+    ON C.ISBN = L.ISBN
+   AND C.CopyNo = L.CopyNo
+WHERE L.LoanNo = @LoanNo;
+'@
+            Add-DemoParameter -Command $command -Name '@LoanNo' `
+                -Type ([System.Data.SqlDbType]::VarChar) -Size 25 -Value $LoanNo
+            $reader = $command.ExecuteReader()
+            try {
+                if (-not $reader.Read()) {
+                    throw "Khong tim thay LoanNo '$LoanNo'."
+                }
+
+                return [pscustomobject]@{
+                    LoanNo = $reader['LoanNo']
+                    MemberNo = $reader['MemberNo']
+                    FullName = $reader['FullName']
+                    ISBN = $reader['ISBN']
+                    Title = $reader['Title']
+                    CopyNo = $reader['CopyNo']
+                    BorrowingDate = ([datetime]$reader['BorrowingDate']).ToString('yyyy-MM-dd')
+                    DueDate = ([datetime]$reader['DueDate']).ToString('yyyy-MM-dd')
+                    ReturnDate = if ($reader['ReturnDate'] -is [DBNull]) { $null } else { ([datetime]$reader['ReturnDate']).ToString('yyyy-MM-dd') }
+                    CopyCondition = $reader['CopyCondition']
+                }
+            }
+            finally {
+                $reader.Dispose()
+            }
+        }
+        finally {
+            $command.Dispose()
+        }
+    }
+    finally {
+        $connection.Dispose()
+    }
+}
+
+function Format-ReturnLoanDetails {
+    param($Details)
+
+    $returnStatus = if ($null -eq $Details.ReturnDate) { 'Chua tra' } else { "Da tra ngay $($Details.ReturnDate)" }
+    return "LoanNo: $($Details.LoanNo) | Thanh vien: $($Details.FullName) ($($Details.MemberNo))`r`nSach: $($Details.Title) | ISBN: $($Details.ISBN) | Ban sao: $($Details.CopyNo)`r`nMuon: $($Details.BorrowingDate) | Han tra: $($Details.DueDate) | Tinh trang hien tai: $($Details.CopyCondition) | $returnStatus"
+}
+
+function Invoke-ReturnDemo {
+    $loanNo = $script:returnLoanNo.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($loanNo)) {
+        throw 'Nhap LoanNo can tra.'
+    }
+
+    $details = Get-ReturnLoanDetails -LoanNo $loanNo
+    $script:returnDetails.Text = Format-ReturnLoanDetails -Details $details
+    if ($null -ne $details.ReturnDate) {
+        throw "LoanNo '$loanNo' da duoc tra ngay $($details.ReturnDate)."
+    }
+
+    $persistenceNotice = if ($script:persistDemoChanges) {
+        "Giao dich se duoc COMMIT va luu that tren database '$($script:databaseBox.Text.Trim())'."
+    }
+    else {
+        'Day la transaction demo va se duoc rollback.'
+    }
+    $confirmation = [System.Windows.Forms.MessageBox]::Show(
+        "Xac nhan tra sach cho thanh vien:`r`n`r`n$(Format-ReturnLoanDetails -Details $details)`r`n`r`nNgay tra: $($script:returnDate.Value.ToString('yyyy-MM-dd'))`r`nTinh trang sau khi tra: $($script:returnCondition.SelectedItem)`r`n`r`n$persistenceNotice",
+        'Xac nhan tra sach',
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Question
+    )
+    if ($confirmation -ne [System.Windows.Forms.DialogResult]::Yes) {
+        Write-DemoLog "Da huy demo tra sach ($loanNo)."
+        return
+    }
+
+    $finishTransactionSql = if ($script:persistDemoChanges) { 'COMMIT TRANSACTION;' } else { 'ROLLBACK TRANSACTION;' }
+    $connection = New-TestConnection -TargetServer $script:serverBox.Text.Trim() `
+        -TargetDatabase $script:databaseBox.Text.Trim()
+    try {
+        $command = $connection.CreateCommand()
+        try {
+            $command.CommandText = @"
 SET XACT_ABORT ON;
 BEGIN TRY
     BEGIN TRANSACTION;
@@ -304,14 +424,14 @@ BEGIN TRY
         @LoanNo = @LoanNo,
         @ReturnDate = @ReturnDate,
         @CopyCondition = @CopyCondition;
-    ROLLBACK TRANSACTION;
+    $finishTransactionSql
 END TRY
 BEGIN CATCH
     IF XACT_STATE() <> 0
         ROLLBACK TRANSACTION;
     THROW;
 END CATCH;
-'@
+"@
             Add-DemoParameter -Command $command -Name '@LoanNo' `
                 -Type ([System.Data.SqlDbType]::VarChar) -Size 25 -Value $loanNo
             Add-DemoParameter -Command $command -Name '@ReturnDate' `
@@ -319,7 +439,12 @@ END CATCH;
             Add-DemoParameter -Command $command -Name '@CopyCondition' `
                 -Type ([System.Data.SqlDbType]::VarChar) -Size 10 -Value $script:returnCondition.SelectedItem
             [void]$command.ExecuteNonQuery()
-            Write-DemoLog "Tra thanh cong trong transaction demo; thay doi da rollback an toan ($loanNo)."
+            if ($script:persistDemoChanges) {
+                Write-DemoLog "Tra sach da commit va luu that tren database ($loanNo)."
+            }
+            else {
+                Write-DemoLog "Tra thanh cong trong transaction demo; thay doi da rollback an toan ($loanNo)."
+            }
         }
         finally {
             $command.Dispose()
@@ -396,12 +521,18 @@ Set-DemoButtonStyle -Button $connectButton
 $connectionPanel.Controls.Add($connectButton)
 
 $safeModeLabel = [System.Windows.Forms.Label]::new()
-$safeModeLabel.Text = 'SAFE DEMO  |  writes roll back'
+$safeModeLabel.Text = if ($script:persistDemoChanges) { 'LIVE DEMO  |  writes persist' } else { 'SAFE DEMO  |  writes roll back' }
 $safeModeLabel.Location = [System.Drawing.Point]::new(740, 30)
 $safeModeLabel.Size = [System.Drawing.Size]::new(270, 26)
 $safeModeLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
-$safeModeLabel.BackColor = [System.Drawing.Color]::FromArgb(220, 252, 231)
-$safeModeLabel.ForeColor = [System.Drawing.Color]::FromArgb(21, 128, 61)
+if ($script:persistDemoChanges) {
+    $safeModeLabel.BackColor = [System.Drawing.Color]::FromArgb(254, 226, 226)
+    $safeModeLabel.ForeColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
+}
+else {
+    $safeModeLabel.BackColor = [System.Drawing.Color]::FromArgb(220, 252, 231)
+    $safeModeLabel.ForeColor = [System.Drawing.Color]::FromArgb(21, 128, 61)
+}
 $connectionPanel.Controls.Add($safeModeLabel)
 
 $tabs = [System.Windows.Forms.TabControl]::new()
@@ -499,12 +630,19 @@ $returnTab.BackColor = [System.Drawing.Color]::White
 
 $script:returnLoanNo = Add-TextInput -Parent $returnTab -Label 'LoanNo chua tra' `
     -Value 'OPEN-RETURN' -X 20 -Y 25 -Width 300
+$returnLookupButton = [System.Windows.Forms.Button]::new()
+$returnLookupButton.Text = 'Xem thong tin luot'
+$returnLookupButton.Location = [System.Drawing.Point]::new(340, 43)
+$returnLookupButton.Size = [System.Drawing.Size]::new(170, 34)
+$returnLookupButton.UseVisualStyleBackColor = $false
+Set-DemoButtonStyle -Button $returnLookupButton
+$returnTab.Controls.Add($returnLookupButton)
 $script:returnDate = Add-DateInput -Parent $returnTab -Label 'ReturnDate' `
-    -Value ([datetime]::Today) -X 370 -Y 25 -Width 230
+    -Value ([datetime]::Today) -X 550 -Y 25 -Width 230
 
-Add-FormLabel -Parent $returnTab -Text 'Tinh trang khi tra' -X 20 -Y 105 -Width 180 | Out-Null
+Add-FormLabel -Parent $returnTab -Text 'Tinh trang khi tra' -X 20 -Y 92 -Width 180 | Out-Null
 $script:returnCondition = [System.Windows.Forms.ComboBox]::new()
-$script:returnCondition.Location = [System.Drawing.Point]::new(20, 132)
+$script:returnCondition.Location = [System.Drawing.Point]::new(20, 119)
 $script:returnCondition.Size = [System.Drawing.Size]::new(230, 28)
 $script:returnCondition.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
 $script:returnCondition.Font = [System.Drawing.Font]::new('Segoe UI', 10)
@@ -513,9 +651,18 @@ $script:returnCondition.Font = [System.Drawing.Font]::new('Segoe UI', 10)
 $script:returnCondition.SelectedIndex = 0
 $returnTab.Controls.Add($script:returnCondition)
 
+$script:returnDetails = [System.Windows.Forms.Label]::new()
+$script:returnDetails.Text = 'Nhap LoanNo va bam Xem thong tin luot de xem thanh vien, sach va trang thai.'
+$script:returnDetails.Location = [System.Drawing.Point]::new(20, 160)
+$script:returnDetails.Size = [System.Drawing.Size]::new(980, 75)
+$script:returnDetails.BackColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
+$script:returnDetails.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
+$script:returnDetails.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$returnTab.Controls.Add($script:returnDetails)
+
 $returnHint = [System.Windows.Forms.Label]::new()
-$returnHint.Text = 'Nut Tra sach goi dbo.sp_ReturnBook; thay doi se rollback sau khi procedure chay thanh cong.'
-$returnHint.Location = [System.Drawing.Point]::new(20, 200)
+$returnHint.Text = 'Nut Demo tra sach se hien thong tin va hoi xac nhan; transaction demo rollback sau khi procedure chay thanh cong.'
+$returnHint.Location = [System.Drawing.Point]::new(20, 240)
 $returnHint.Size = [System.Drawing.Size]::new(900, 45)
 $returnHint.BackColor = [System.Drawing.Color]::FromArgb(239, 246, 255)
 $returnHint.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
@@ -524,7 +671,7 @@ $returnTab.Controls.Add($returnHint)
 
 $returnButton = [System.Windows.Forms.Button]::new()
 $returnButton.Text = 'Demo tra sach'
-$returnButton.Location = [System.Drawing.Point]::new(20, 270)
+$returnButton.Location = [System.Drawing.Point]::new(20, 300)
 $returnButton.Size = [System.Drawing.Size]::new(180, 42)
 $returnButton.UseVisualStyleBackColor = $false
 Set-DemoButtonStyle -Button $returnButton
@@ -592,6 +739,28 @@ $borrowButton.Add_Click({
         [System.Windows.Forms.MessageBox]::Show(
             $_.Exception.Message,
             'Muon sach that bai',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning
+        ) | Out-Null
+    }
+})
+
+$returnLookupButton.Add_Click({
+    try {
+        $loanNo = $script:returnLoanNo.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($loanNo)) {
+            throw 'Nhap LoanNo can tra cuu.'
+        }
+        $details = Get-ReturnLoanDetails -LoanNo $loanNo
+        $script:returnDetails.Text = Format-ReturnLoanDetails -Details $details
+        Write-DemoLog "Da tra cuu luot $loanNo cho $($details.FullName) ($($details.MemberNo))."
+    }
+    catch {
+        $script:returnDetails.Text = 'Khong lay duoc thong tin luot muon.'
+        Write-DemoLog "LOI TRA CUU LUOT TRA: $($_.Exception.Message)"
+        [System.Windows.Forms.MessageBox]::Show(
+            $_.Exception.Message,
+            'Tra cuu luot muon that bai',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Warning
         ) | Out-Null

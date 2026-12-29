@@ -31,7 +31,7 @@ function New-TestConnection {
         $command = $connection.CreateCommand()
         try {
             $command.CommandText = @'
-IF DB_NAME() NOT LIKE 'LibraryPractice[_]Stage2[_]Test[_]'
+IF DB_NAME() NOT LIKE 'LibraryPractice[_]Stage2[_]Test[_]%'
    OR NOT EXISTS
    (
        SELECT 1
